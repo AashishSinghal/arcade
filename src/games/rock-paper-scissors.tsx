@@ -193,11 +193,10 @@ async function loadRecognizer(): Promise<GestureRecognizer> {
 
 // "Pixel Hand Gesture Cursor Asset" by Lintnaya, CC0: https://lintnaya.itch.io/pixel-hand-gesture-asset
 // 16x16 sprites in public/sprites/hands, drawn scaled up with nearest-neighbour.
-export type PoseName = Move | "fist" | "thumbsUp" | "middleFinger" | "rockOn" | "point"
+export type PoseName = Move | "thumbsUp" | "middleFinger" | "rockOn" | "point"
 
 const SPRITE: Record<PoseName, string> = {
   rock: "/sprites/hands/rock.png",
-  fist: "/sprites/hands/rock.png",
   paper: "/sprites/hands/paper.png",
   scissors: "/sprites/hands/scissors.png",
   thumbsUp: "/sprites/hands/thumbs-up.png",
@@ -207,7 +206,6 @@ const SPRITE: Record<PoseName, string> = {
 }
 const POSE_LABEL: Record<PoseName, string> = {
   rock: "Rock",
-  fist: "Fist",
   paper: "Paper",
   scissors: "Scissors",
   thumbsUp: "Thumbs up",
@@ -227,7 +225,7 @@ const CYCLE: PoseName[] = [
 
 const PIXEL_FONT = { fontFamily: '"Press Start 2P", ui-monospace, monospace' } as const
 
-type HandAnim = "pump" | "pop" | "shake" | "flip"
+type HandAnim = "pump" | "pop" | "shake"
 
 // Motion for a sprite swap. Skipped entirely for reduced-motion users.
 function animateHand(el: HTMLElement | null, kind: HandAnim) {
@@ -258,10 +256,6 @@ function animateHand(el: HTMLElement | null, kind: HandAnim) {
         { transform: "translateX(0)" },
       ],
       { duration: 360, easing: "steps(5)" },
-    ],
-    flip: [
-      [{ transform: "scaleX(1)" }, { transform: "scaleX(0)" }, { transform: "scaleX(1)" }],
-      { duration: 320, easing: "steps(4)" },
     ],
   }
   const [keyframes, options] = frames[kind]
@@ -299,6 +293,315 @@ function HandSprite({
     />
   )
 }
+
+/* ------------------------------------------------------------------ */
+/* Realistic 3D hand (three.js)                                        */
+/* ------------------------------------------------------------------ */
+
+// Skinned from Blender Studio's "Human Base Meshes" realistic hand (CC0). hand.glb has one
+// morph target (joint shape fix) and one single-key clip (bone angles) per pose.
+const HAND_DIR = "/models/hand/"
+
+// How the wrist is presented per pose: [turn about the forearm, lean sideways, tip to camera].
+// A turn of PI shows the back of the hand, as an opponent facing you would.
+const VIEW: Record<PoseName, [number, number, number]> = {
+  rock: [3.35, 0.34, 0.12],
+  paper: [2.9, 0.12, 0],
+  scissors: [2.7, 0.14, 0],
+  thumbsUp: [3.0, -1.2, 0],
+  point: [2.8, 0.14, 0],
+  rockOn: [3.0, 0.14, 0],
+  middleFinger: [3.1, 0.08, 0],
+}
+
+type HandScene = {
+  setPose: (pose: PoseName, instant?: boolean) => void
+  pump: () => void
+  pop: () => void
+  turn: (dx: number, dy: number) => void
+  dispose: () => void
+}
+
+async function createHandScene(host: HTMLElement): Promise<HandScene> {
+  const [THREE, { GLTFLoader }, { RoomEnvironment }] = await Promise.all([
+    import("three"),
+    import("three/examples/jsm/loaders/GLTFLoader.js"),
+    import("three/examples/jsm/environments/RoomEnvironment.js"),
+  ])
+  const textures = new THREE.TextureLoader()
+  const [gltf, color, normal, orm] = await Promise.all([
+    new GLTFLoader().loadAsync(`${HAND_DIR}hand.glb`),
+    ...["color", "normal", "orm"].map((n) => textures.loadAsync(`${HAND_DIR}skin_${n}.webp`)),
+  ])
+
+  // throws when WebGL is unavailable; the caller falls back to the sprite
+  const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true })
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+  renderer.toneMapping = THREE.ACESFilmicToneMapping
+  renderer.toneMappingExposure = 1
+  renderer.shadowMap.enabled = true
+  renderer.domElement.style.cssText = "display:block;width:100%;height:100%"
+  host.appendChild(renderer.domElement)
+
+  const scene = new THREE.Scene()
+  const pmrem = new THREE.PMREMGenerator(renderer)
+  const room = new RoomEnvironment()
+  const env = pmrem.fromScene(room, 0.04)
+  scene.environment = env.texture
+  scene.environmentIntensity = 0.24
+  room.dispose()
+  pmrem.dispose()
+
+  const camera = new THREE.PerspectiveCamera(26, 4 / 3, 0.05, 5)
+  camera.position.set(0, 0.11, 0.58)
+  camera.lookAt(0, 0.082, 0)
+
+  const key = new THREE.DirectionalLight(0xfff0e2, 3.0)
+  key.position.set(-0.62, 0.42, 0.26)
+  key.castShadow = true
+  key.shadow.mapSize.set(1024, 1024)
+  Object.assign(key.shadow.camera, { left: -0.2, right: 0.2, top: 0.25, bottom: -0.2 })
+  key.shadow.camera.near = 0.2
+  key.shadow.camera.far = 1.4
+  key.shadow.bias = -0.0002
+  key.shadow.normalBias = 0.0025
+  key.shadow.radius = 5
+  // neon bounce from the street: cyan and magenta rims
+  const cyan = new THREE.DirectionalLight(0x35d8ff, 1.5)
+  cyan.position.set(0.5, 0.15, -0.35)
+  const pink = new THREE.DirectionalLight(0xff3d9a, 0.9)
+  pink.position.set(-0.55, -0.05, -0.3)
+  scene.add(key, cyan, pink)
+
+  for (const t of [color, normal, orm]) {
+    t.flipY = false // glTF UV convention
+    t.anisotropy = renderer.capabilities.getMaxAnisotropy()
+  }
+  color.colorSpace = THREE.SRGBColorSpace
+  const skin = new THREE.MeshPhysicalMaterial({
+    map: color,
+    normalMap: normal,
+    normalScale: new THREE.Vector2(1, -1),
+    roughnessMap: orm, // G: roughness; R (clearcoatMap): nails; B: how thin the flesh is
+    roughness: 1,
+    clearcoat: 0.22,
+    clearcoatMap: orm,
+    clearcoatRoughness: 0.3,
+    specularIntensity: 0.7,
+    sheen: 0.2,
+    sheenColor: 0xffd2c0,
+    sheenRoughness: 0.55,
+  })
+  // cheap subsurface scattering: red light wraps past the terminator and glows through fingers
+  skin.onBeforeCompile = (shader) => {
+    shader.fragmentShader = shader.fragmentShader.replace(
+      "#include <lights_fragment_end>",
+      `#include <lights_fragment_end>
+      #if NUM_DIR_LIGHTS > 0
+      {
+        float thin = texture2D(roughnessMap, vRoughnessMapUv).b;
+        for (int i = 0; i < NUM_DIR_LIGHTS; i++) {
+          vec3 L = directionalLights[i].direction;
+          float nl = dot(nonPerturbedNormal, L);
+          vec3 w = vec3(0.4, 0.18, 0.1);
+          vec3 wrap = saturate((nl + w) / (1.0 + w)) - saturate(nl);
+          float through = pow(saturate(dot(geometryViewDir, -L)), 3.0) * thin;
+          reflectedLight.directDiffuse += directionalLights[i].color * diffuseColor.rgb *
+            RECIPROCAL_PI * (wrap * 0.75 + through * vec3(0.5, 0.09, 0.04));
+        }
+      }
+      #endif`
+    )
+  }
+
+  const bones: import("three").Object3D[] = []
+  let mesh: import("three").SkinnedMesh | null = null
+  gltf.scene.traverse((o) => {
+    if ((o as import("three").Bone).isBone) bones.push(o)
+    if ((o as import("three").SkinnedMesh).isSkinnedMesh) mesh = o as import("three").SkinnedMesh
+  })
+  if (!mesh) throw new Error("hand.glb has no skinned mesh")
+  const hand = mesh as import("three").SkinnedMesh
+  hand.material = skin
+  hand.castShadow = hand.receiveShadow = true
+  hand.frustumCulled = false // bounds are for the rest pose
+
+  const angles = {} as Record<string, import("three").Quaternion[]>
+  for (const clip of gltf.animations) {
+    angles[clip.name] = bones.map((bone) => {
+      const track = clip.tracks.find((t) => t.name === `${bone.name}.quaternion`)
+      return track ? new THREE.Quaternion().fromArray(track.values) : bone.quaternion.clone()
+    })
+  }
+
+  // elbow (pumps and leans) > forearm twist > model turned fingers-up, palm to camera
+  const elbow = new THREE.Group()
+  const twist = new THREE.Group()
+  gltf.scene.rotation.x = Math.PI
+  twist.position.y = 0.24
+  twist.add(gltf.scene)
+  elbow.add(twist)
+  scene.add(elbow)
+
+  const reduced = prefersReducedMotion()
+  let pose: PoseName = "rock"
+  let pumpAt = -1e9
+  let popAt = -1e9
+  const view = [...VIEW.rock]
+  const drag = [0, 0]
+  let last = performance.now()
+  let raf = 0
+
+  const step = (k: number) => {
+    const target = angles[pose]
+    if (!target) return
+    bones.forEach((b, i) => b.quaternion.slerp(target[i], k))
+    const dict = hand.morphTargetDictionary ?? {}
+    const w = hand.morphTargetInfluences ?? []
+    for (const name in dict) {
+      const i = dict[name]
+      w[i] += ((name === pose ? 1 : 0) - w[i]) * k
+    }
+    VIEW[pose].forEach((v, i) => (view[i] += (v - view[i]) * k))
+  }
+
+  const frame = (now: number) => {
+    raf = requestAnimationFrame(frame)
+    const dt = Math.min(0.05, (now - last) / 1000)
+    last = now
+    step(1 - Math.exp(-18 * dt))
+    const arc = (from: number, ms: number) => {
+      const t = (now - from) / ms
+      return t > 0 && t < 1 ? Math.sin(Math.PI * t) : 0
+    }
+    const lift = arc(pumpAt, BEAT_MS * 0.75)
+    const punch = arc(popAt, 320)
+    const idle = reduced ? 0 : Math.sin(now / 900)
+    twist.rotation.y = view[0] + drag[0] + idle * 0.035
+    elbow.rotation.z = view[1] + idle * 0.008
+    elbow.rotation.x = view[2] + drag[1] - lift * 0.14 + punch * 0.12
+    // swing the elbow so the hand stays centred however far the forearm leans
+    elbow.position.x = Math.sin(view[1]) * 0.3
+    elbow.position.y = 0.06 - Math.cos(view[1]) * 0.3 + lift * 0.035 - punch * 0.008 + idle * 0.0015
+    renderer.render(scene, camera)
+  }
+
+  const resize = new ResizeObserver(() => {
+    const { clientWidth: w, clientHeight: h } = host
+    if (!w || !h) return
+    renderer.setSize(w, h, false)
+    camera.aspect = w / h
+    camera.updateProjectionMatrix()
+  })
+  resize.observe(host)
+  raf = requestAnimationFrame(frame)
+
+  return {
+    setPose(next, instant) {
+      pose = next
+      if (instant || reduced) step(1)
+    },
+    pump() {
+      if (!reduced) pumpAt = performance.now()
+    },
+    pop() {
+      if (!reduced) popAt = performance.now()
+    },
+    turn(dx, dy) {
+      drag[0] += dx
+      drag[1] = Math.max(-1, Math.min(1, drag[1] + dy))
+    },
+    dispose() {
+      cancelAnimationFrame(raf)
+      resize.disconnect()
+      hand.geometry.dispose()
+      hand.skeleton.dispose()
+      skin.dispose()
+      for (const t of [color, normal, orm, env]) t.dispose()
+      renderer.dispose()
+      renderer.forceContextLoss()
+      renderer.domElement.remove()
+    },
+  }
+}
+
+/** The 3D hand filling its parent. Shows the pixel sprite instead if WebGL or the model fails. */
+function Hand3D({
+  pose,
+  anim,
+  turnable = false,
+}: {
+  pose: PoseName
+  anim?: { kind: HandAnim; tick: number }
+  turnable?: boolean
+}) {
+  const hostRef = useRef<HTMLDivElement>(null)
+  const sceneRef = useRef<HandScene | null>(null)
+  const poseRef = useRef(pose)
+  const [load, setLoad] = useState<"loading" | "ready" | "failed">("loading")
+
+  useEffect(() => {
+    poseRef.current = pose
+    sceneRef.current?.setPose(pose)
+  }, [pose])
+
+  useEffect(() => {
+    const host = hostRef.current
+    if (!host) return
+    let gone = false
+    createHandScene(host).then(
+      (made) => {
+        if (gone) return made.dispose()
+        sceneRef.current = made
+        made.setPose(poseRef.current, true)
+        setLoad("ready")
+      },
+      () => {
+        if (!gone) setLoad("failed")
+      }
+    )
+    return () => {
+      gone = true
+      sceneRef.current?.dispose()
+      sceneRef.current = null
+    }
+  }, [])
+
+  const tick = anim?.tick ?? 0
+  const kind = anim?.kind
+  useEffect(() => {
+    if (tick > 0 && (kind === "pump" || kind === "pop")) sceneRef.current?.[kind]()
+  }, [tick, kind])
+
+  return (
+    <div
+      className={`absolute inset-0 ${turnable ? "cursor-grab touch-none" : ""}`}
+      onPointerMove={(e) => {
+        if (turnable && e.buttons === 1)
+          sceneRef.current?.turn(e.movementX * 0.012, e.movementY * 0.008)
+      }}
+    >
+      <div ref={hostRef} aria-hidden="true" className="absolute inset-0" />
+      {load === "loading" && (
+        <span
+          className="absolute inset-0 flex items-center justify-center text-[10px] uppercase text-faint"
+          style={PIXEL_FONT}
+        >
+          Loading hand…
+        </span>
+      )}
+      {load === "failed" && (
+        <div className="absolute inset-0 flex items-center justify-center pb-10">
+          <HandSprite pose={pose} anim={anim} className="w-[44%] max-w-[15rem]" />
+        </div>
+      )}
+    </div>
+  )
+}
+
+const STAGE_LIGHT = {
+  background: "radial-gradient(ellipse at 50% 42%, #2b2253 0%, #150f33 55%, #0b0820 100%)",
+} as const
 
 /* ------------------------------------------------------------------ */
 /* Game component                                                      */
@@ -737,8 +1040,8 @@ export default function RockPaperScissors() {
             Rock Paper Scissors
           </h2>
           <p className="max-w-xs text-sm text-muted">
-            Face a pixel CPU hand. Throw rock, paper or scissors with your own hand on camera, or
-            just tap a button. Your camera image is never shown or sent anywhere. Only a hand
+            Face a lifelike 3D CPU hand. Throw rock, paper or scissors with your own hand on camera,
+            or just tap a button. Your camera image is never shown or sent anywhere. Only a hand
             outline is drawn.
           </p>
           <div className="flex flex-wrap justify-center gap-3">
@@ -763,28 +1066,17 @@ export default function RockPaperScissors() {
           <div
             role="img"
             aria-label={stageLabel}
-            className="relative aspect-[4/3] w-full overflow-hidden rounded-xl border-2 border-teal/60 bg-surface shadow-[0_0_28px_var(--color-teal-soft)]"
+            className="relative aspect-[4/3] w-full overflow-hidden rounded-xl border-2 border-teal/60 shadow-[0_0_28px_var(--color-teal-soft)]"
+            style={STAGE_LIGHT}
           >
-            {/* CRT scanlines */}
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-0 z-10 opacity-40"
-              style={{
-                backgroundImage:
-                  "repeating-linear-gradient(0deg, rgba(0,0,0,.35) 0 1px, transparent 1px 3px)",
-              }}
+            <Hand3D
+              pose={cpuPose}
+              anim={
+                popTick > pumpTick
+                  ? { kind: "pop", tick: popTick }
+                  : { kind: "pump", tick: pumpTick }
+              }
             />
-            <div className="absolute inset-0 flex items-center justify-center pb-10">
-              <HandSprite
-                pose={cpuPose}
-                anim={
-                  popTick > pumpTick
-                    ? { kind: "pop", tick: popTick }
-                    : { kind: "pump", tick: pumpTick }
-                }
-                className="w-[44%] max-w-[15rem]"
-              />
-            </div>
             <span
               className="absolute left-3 top-3 text-[10px] uppercase tracking-wider text-teal"
               style={PIXEL_FONT}
@@ -954,7 +1246,16 @@ export default function RockPaperScissors() {
         </>
       )}
       <p className="mt-6 text-center text-xs text-faint">
-        Hand sprites:{" "}
+        3D hand: built on Blender Studio's{" "}
+        <a
+          href="https://download.blender.org/demo/asset-bundles/human-base-meshes/"
+          target="_blank"
+          rel="noreferrer"
+          className="underline-offset-4 hover:text-teal hover:underline"
+        >
+          Human Base Meshes
+        </a>{" "}
+        (CC0). Hand icons:{" "}
         <a
           href="https://lintnaya.itch.io/pixel-hand-gesture-asset"
           target="_blank"
@@ -976,32 +1277,27 @@ export default function RockPaperScissors() {
 const ANIMS: { id: HandAnim; label: string }[] = [
   { id: "pop", label: "Pop" },
   { id: "pump", label: "Pump" },
-  { id: "shake", label: "Shake" },
-  { id: "flip", label: "Flip" },
 ]
 
 export function HandDebug() {
-  const [pose, setPose] = useState<PoseName>("rock")
-  const [kind, setKind] = useState<HandAnim>("pop")
-  const [tick, setTick] = useState(0)
+  // ?pose=scissors opens straight on a pose
+  const [pose, setPose] = useState<PoseName>(() => {
+    const asked = new URLSearchParams(window.location.search).get("pose")
+    return CYCLE.find((name) => name === asked) ?? "rock"
+  })
+  const [anim, setAnim] = useState<{ kind: HandAnim; tick: number }>({ kind: "pop", tick: 0 })
   const [auto, setAuto] = useState(false)
-  const [scale, setScale] = useState(12)
-  const indexRef = useRef(0)
 
   const choose = (name: PoseName) => {
     setPose(name)
-    setTick((t) => t + 1)
-    const at = CYCLE.indexOf(name)
-    if (at >= 0) indexRef.current = at
+    setAnim((a) => ({ kind: "pop", tick: a.tick + 1 }))
   }
-  const next = () => choose(CYCLE[(indexRef.current + 1) % CYCLE.length])
 
   useEffect(() => {
     if (!auto) return
     const id = window.setInterval(() => {
-      indexRef.current = (indexRef.current + 1) % CYCLE.length
-      setPose(CYCLE[indexRef.current])
-      setTick((t) => t + 1)
+      setPose((p) => CYCLE[(CYCLE.indexOf(p) + 1) % CYCLE.length])
+      setAnim((a) => ({ kind: "pop", tick: a.tick + 1 }))
     }, 1400)
     return () => window.clearInterval(id)
   }, [auto])
@@ -1011,26 +1307,18 @@ export function HandDebug() {
 
   return (
     <div className="mx-auto w-full max-w-xl font-sans text-fg">
-      <h1 className="mb-1 text-xl font-semibold tracking-tight">Hand sprites</h1>
+      <h1 className="mb-1 text-xl font-semibold tracking-tight">3D hand</h1>
       <p className="mb-4 text-sm text-muted">
-        Click the hand to cycle gestures, pick a transition, or auto-cycle to watch the swaps.
+        Pick a gesture, drag the hand to turn it, or auto-cycle to watch the transitions.
       </p>
-      <button
-        type="button"
-        onClick={next}
-        aria-label={`Hand showing ${POSE_LABEL[pose]}. Click for the next gesture.`}
-        className="relative flex aspect-[4/3] w-full items-center justify-center overflow-hidden border-2 border-line bg-surface"
+      <div
+        role="img"
+        aria-label={`Hand showing ${POSE_LABEL[pose]}`}
+        className="relative aspect-[4/3] w-full overflow-hidden border-2 border-line"
+        style={STAGE_LIGHT}
       >
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-0 opacity-40"
-          style={{
-            backgroundImage:
-              "repeating-linear-gradient(0deg, rgba(0,0,0,.35) 0 1px, transparent 1px 3px)",
-          }}
-        />
-        <HandSprite pose={pose} anim={{ kind, tick }} size={scale * 16} />
-      </button>
+        <Hand3D pose={pose} anim={anim} turnable />
+      </div>
       <div
         className="mt-4 flex flex-wrap gap-2"
         role="group"
@@ -1052,19 +1340,15 @@ export function HandDebug() {
       <div
         className="mt-4 flex flex-wrap items-center gap-2"
         role="group"
-        aria-label="Transition"
+        aria-label="Motion"
         style={PIXEL_FONT}
       >
         {ANIMS.map((a) => (
           <button
             key={a.id}
             type="button"
-            onClick={() => {
-              setKind(a.id)
-              setTick((t) => t + 1)
-            }}
-            aria-pressed={kind === a.id}
-            className={`${btn} ${kind === a.id ? "!border-teal !text-teal" : ""}`}
+            onClick={() => setAnim((p) => ({ kind: a.id, tick: p.tick + 1 }))}
+            className={btn}
           >
             {a.label}
           </button>
@@ -1078,19 +1362,6 @@ export function HandDebug() {
           {auto ? "Stop" : "Auto-cycle"}
         </button>
       </div>
-      <label className="mt-4 flex items-center gap-3 text-xs text-muted">
-        Scale
-        <input
-          type="range"
-          min={4}
-          max={20}
-          value={scale}
-          onChange={(e) => setScale(parseInt(e.target.value, 10))}
-          aria-label="Sprite scale"
-          className="accent-gold"
-        />
-        <span className="font-mono tabular-nums">{scale}x</span>
-      </label>
     </div>
   )
 }
